@@ -65,8 +65,15 @@ interface IResolvedProperty {
     apply: (value: number[]) => void;
 }
 
+interface IResolvedTarget {
+    property: IResolvedProperty;
+    /** For a single-element target, the component of the property it covers. */
+    element?: number;
+}
+
 interface IResponseRecord {
     property: IResolvedProperty;
+    element?: number;
     sampler: ICharacterSamplerData;
     neutral: number[];
 }
@@ -245,13 +252,21 @@ export class CharacterExpressionController {
             const t = v * entry.duration;
             for (const record of entry.records) {
                 const property = record.property;
-                const sample = SampleCharacterSampler(record.sampler, property.componentCount, t, property.kind === "rotation");
                 let list = contributions.get(property);
                 if (!list) {
                     list = [];
                     contributions.set(property, list);
                 }
-                list.push({ sample, neutral: record.neutral });
+                if (record.element === undefined) {
+                    list.push({ sample: SampleCharacterSampler(record.sampler, property.componentCount, t, property.kind === "rotation"), neutral: record.neutral });
+                } else {
+                    // An element record contributes only to its own component of the canonical property.
+                    const sample = new Array<number>(property.componentCount).fill(0);
+                    const neutral = new Array<number>(property.componentCount).fill(0);
+                    sample[record.element] = SampleCharacterSampler(record.sampler, 1, t, false)[0];
+                    neutral[record.element] = record.neutral[0];
+                    list.push({ sample, neutral });
+                }
             }
         });
 
@@ -437,22 +452,29 @@ export class KHR_character_expression implements IGLTFLoaderExtension {
             if (!pointer) {
                 continue;
             }
-            const property = this._resolveProperty(`${context}/extensions/${derived}`, derived, pointer, converter, resolved);
-            if (!property) {
+            const target = this._resolveProperty(`${context}/extensions/${derived}`, derived, pointer, converter, resolved);
+            if (!target) {
                 continue;
             }
-            if (targetsInAnimation.has(property.key)) {
-                Logger.Warn(`${context}: channel ${channelIndex} targets ${property.key} more than once in animation ${animation.index}`);
+            const { property, element } = target;
+            // A whole-property target overlaps every element target of the same property.
+            const overlaps =
+                element === undefined
+                    ? Array.from(targetsInAnimation).some((key) => key === property.key || key.startsWith(`${property.key}/`))
+                    : targetsInAnimation.has(property.key) || targetsInAnimation.has(`${property.key}/${element}`);
+            if (overlaps) {
+                Logger.Warn(`${context}: channel ${channelIndex} overlaps another target of ${property.key} in animation ${animation.index}`);
                 continue;
             }
-            targetsInAnimation.add(property.key);
+            targetsInAnimation.add(element === undefined ? property.key : `${property.key}/${element}`);
+            const componentCount = element === undefined ? property.componentCount : 1;
             const sampler = samplerData.get(channel.sampler)!;
-            const expected = sampler.input.length * property.componentCount * (sampler.interpolation === "CUBICSPLINE" ? 3 : 1);
+            const expected = sampler.input.length * componentCount * (sampler.interpolation === "CUBICSPLINE" ? 3 : 1);
             if (sampler.output.length !== expected) {
-                Logger.Warn(`${context}: channel ${channelIndex} output has ${sampler.output.length} values; ${expected} expected for ${property.key}`);
+                Logger.Warn(`${context}: channel ${channelIndex} output has ${sampler.output.length} values; ${expected} expected for ${pointer}`);
                 continue;
             }
-            records.push({ property, sampler, neutral: SampleCharacterSampler(sampler, property.componentCount, 0, property.kind === "rotation") });
+            records.push({ property, element, sampler, neutral: SampleCharacterSampler(sampler, componentCount, 0, property.kind === "rotation") });
         }
 
         return { name: expression.name, animation: expression.animation, duration, records };
@@ -475,11 +497,7 @@ export class KHR_character_expression implements IGLTFLoaderExtension {
         pointer: string,
         converter: ReturnType<typeof GetPathToObjectConverter>,
         resolved: Map<string, IResolvedProperty>
-    ): Nullable<IResolvedProperty> {
-        const existing = resolved.get(pointer);
-        if (existing) {
-            return existing;
-        }
+    ): Nullable<IResolvedTarget> {
         const gltf = this._loader.gltf;
         let property: Nullable<IResolvedProperty>;
 
@@ -498,29 +516,44 @@ export class KHR_character_expression implements IGLTFLoaderExtension {
                     Logger.Warn(`${context}: ${pointer} is not a node transform`);
                     return null;
                 }
-                property = this._resolveWeights(context, pointer, node, nodeMatch[3], converter);
-            } else {
-                if (derived !== JOINT) {
-                    Logger.Warn(`${context}: ${pointer} is not a morph weight`);
+                // Whole-array and element targets share one canonical N-element property.
+                const key = `/nodes/${node.index}/weights`;
+                property = resolved.get(key) ?? this._resolveWeights(context, key, node, converter);
+                if (!property) {
                     return null;
                 }
-                if (node.matrix) {
-                    Logger.Warn(`${context}: node ${node.index} defines matrix and cannot be a joint expression target`);
+                resolved.set(key, property);
+                if (nodeMatch[3] === undefined) {
+                    return { property };
+                }
+                const element = +nodeMatch[3];
+                if (element >= property.componentCount) {
+                    Logger.Warn(`${context}: ${pointer} is out of range`);
                     return null;
                 }
-                property = this._resolveTransform(pointer, node, path as "translation" | "rotation" | "scale", converter);
+                return { property, element };
             }
+            if (nodeMatch[3] !== undefined || derived !== JOINT) {
+                Logger.Warn(`${context}: ${pointer} is not a valid ${derived} target`);
+                return null;
+            }
+            if (node.matrix) {
+                Logger.Warn(`${context}: node ${node.index} defines matrix and cannot be a joint expression target`);
+                return null;
+            }
+            property = resolved.get(pointer) ?? this._resolveTransform(pointer, node, path as "translation" | "rotation" | "scale", converter);
         } else if (textureMatch && derived === TEXTURE_TRANSFORM) {
-            property = this._resolveTextureTransform(context, pointer, textureMatch[1], textureMatch[2] as "offset" | "scale" | "rotation", converter);
+            property = resolved.get(pointer) ?? this._resolveTextureTransform(context, pointer, textureMatch[1], textureMatch[2] as "offset" | "scale" | "rotation", converter);
         } else {
             Logger.Warn(`${context}: ${pointer} is not a valid ${derived} target`);
             return null;
         }
 
-        if (property) {
-            resolved.set(pointer, property);
+        if (!property) {
+            return null;
         }
-        return property;
+        resolved.set(pointer, property);
+        return { property };
     }
 
     private _resolveTransform(
@@ -549,13 +582,7 @@ export class KHR_character_expression implements IGLTFLoaderExtension {
         };
     }
 
-    private _resolveWeights(
-        context: string,
-        pointer: string,
-        node: INode,
-        elementIndex: string | undefined,
-        converter: ReturnType<typeof GetPathToObjectConverter>
-    ): Nullable<IResolvedProperty> {
+    private _resolveWeights(context: string, key: string, node: INode, converter: ReturnType<typeof GetPathToObjectConverter>): Nullable<IResolvedProperty> {
         const gltf = this._loader.gltf;
         const mesh = node.mesh !== undefined ? ArrayItem.TryGet(gltf.meshes, node.mesh) : null;
         const targetCount = mesh?.primitives[0]?.targets?.length ?? 0;
@@ -570,16 +597,8 @@ export class KHR_character_expression implements IGLTFLoaderExtension {
             setters.push((value) => info.set!(value, object));
         }
 
-        if (elementIndex !== undefined) {
-            const index = +elementIndex;
-            if (index >= targetCount) {
-                Logger.Warn(`${context}: ${pointer} is out of range`);
-                return null;
-            }
-            return { key: pointer, kind: "additive", componentCount: 1, base: [instantiated[index]], apply: (value) => setters[index](value[0]) };
-        }
         return {
-            key: pointer,
+            key,
             kind: "additive",
             componentCount: targetCount,
             base: [...instantiated],

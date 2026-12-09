@@ -178,4 +178,71 @@ describe("KHR_character glTF loading", () => {
         expect(face.morphTargetManager!.getTarget(1).influence).toBe(0);
         expect(head.position.asArray()).toEqual([1, 0, 0]);
     });
+
+    function createWeightsAsset(elementFirst: boolean): IGLTF {
+        const positions = [0, 0, 0, 1, 0, 0, 0, 1, 0];
+        const target = [0, 0, 1, 0, 0, 1, 0, 0, 1];
+        const times = [0, 1];
+        const whole = [0, 0, 0, 0.25, 0, -0.25];
+        const element = [0, 0.25];
+        const views: number[][] = [positions, target, times, whole, element];
+        const bytes = new Uint8Array(new Float32Array(views.flat()).buffer);
+        const binary = Array.from(bytes, (byte) => String.fromCharCode(byte)).join("");
+        let offset = 0;
+        const bufferViews = views.map((view) => {
+            const bufferView = { buffer: 0, byteOffset: offset, byteLength: view.length * 4 };
+            offset += view.length * 4;
+            return bufferView;
+        });
+        const expressions = [
+            { name: "whole", animation: 0, extensions: { KHR_character_expression_morphtarget: { channels: [0] } } },
+            { name: "element", animation: 1, extensions: { KHR_character_expression_morphtarget: { channels: [0] } } },
+        ];
+
+        return {
+            asset: { version: "2.0" },
+            extensionsUsed: ["KHR_character", "KHR_character_expression", "KHR_character_expression_morphtarget", "KHR_animation_pointer"],
+            extensions: {
+                KHR_character: {},
+                KHR_character_expression: { expressions: elementFirst ? expressions.reverse() : expressions },
+            },
+            scene: 0,
+            scenes: [{ nodes: [0] }],
+            nodes: [{ name: "face", mesh: 0, weights: [0.25, 0.5, 0.75] }],
+            meshes: [{ primitives: [{ attributes: { POSITION: 0 }, targets: [{ POSITION: 1 }, { POSITION: 1 }, { POSITION: 1 }] }] }],
+            animations: [
+                { samplers: [{ input: 2, output: 3 }], channels: [{ sampler: 0, target: { node: 0, path: "weights" } }] },
+                {
+                    samplers: [{ input: 2, output: 4 }],
+                    channels: [{ sampler: 0, target: { path: "pointer", extensions: { KHR_animation_pointer: { pointer: "/nodes/0/weights/1" } } } }],
+                },
+            ],
+            accessors: [
+                { bufferView: 0, componentType: 5126, count: 3, type: AccessorType.VEC3, min: [0, 0, 0], max: [1, 1, 0] },
+                { bufferView: 1, componentType: 5126, count: 3, type: AccessorType.VEC3 },
+                { bufferView: 2, componentType: 5126, count: 2, type: AccessorType.SCALAR, min: [0], max: [1] },
+                { bufferView: 3, componentType: 5126, count: 6, type: AccessorType.SCALAR },
+                { bufferView: 4, componentType: 5126, count: 2, type: AccessorType.SCALAR },
+            ],
+            bufferViews,
+            buffers: [{ byteLength: bytes.length, uri: `data:application/octet-stream;base64,${btoa(binary)}` }],
+        } as IGLTF;
+    }
+
+    for (const elementFirst of [false, true]) {
+        it(`aggregates whole-array and element weight targets into one vector (element first: ${elementFirst})`, async () => {
+            const loader = new GLTFFileLoader();
+            const data = (await loader.directLoad(scene, JSON.stringify(createWeightsAsset(elementFirst)))) as IGLTFLoaderData;
+            const result = await loader.importMeshAsync(null, scene, data, "");
+
+            const controller = KHR_character_expression.GetController(result.meshes[0])!;
+            controller.setDriver("whole", 1);
+            controller.setDriver("element", 1);
+            controller.update();
+
+            // Example from the KHR_character_expression_morphtarget specification.
+            const manager = result.meshes.find((mesh) => mesh.morphTargetManager)!.morphTargetManager!;
+            expect([0, 1, 2].map((i) => manager.getTarget(i).influence)).toEqual([0.5, 0.75, 0.5].map((v) => expect.closeTo(v)));
+        });
+    }
 });
